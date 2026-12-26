@@ -79,9 +79,10 @@ class FastLLM:
         print("Loading Hugging Face config...", flush=True)
         self.config = build_config(load_hf_config(self.model_name), self.context_length, self.dtype)
         
-        # Create and load on CPU first to avoid CUDA peak-memory spikes.
+        # "meta" skips random initialization; _load_weights replaces every parameter.
         print("Building model skeleton...", flush=True)
-        self.model = Llama3Model(self.config)
+        with torch.device("meta"):
+            self.model = Llama3Model(self.config)
         
         # Load weights efficiently
         print("Loading model weights...", flush=True)
@@ -154,7 +155,6 @@ class FastLLM:
 
         if target_dtype is not None:
             tensor = tensor.to(dtype=target_dtype)
-        tensor = tensor.to(device=left.device)
         return torch.nn.Parameter(tensor, requires_grad=False)
     
     def _load_weights_into_llama(self, model, param_config, params):

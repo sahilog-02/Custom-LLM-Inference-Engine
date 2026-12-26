@@ -9,9 +9,9 @@ No `transformers.AutoModel` and no `llama.cpp`: grouped-query attention, rotary 
 ## Highlights
 
 - **Readable** — the Llama 3.2 architecture in plain PyTorch modules ([simplestLLM.py](simplestLLM.py)).
-- **Tested against a reference** — logits match Hugging Face's `LlamaForCausalLM` on a small random-weight model ([verify_fastlm.py](verify_fastlm.py)).
-- **Fast on consumer hardware** — **~39 tokens/sec** with a **740 ms** time-to-first-token on a 4 GB laptop GPU (measured before the latest fixes).
-- **Instant warm start** — in-memory model caching cuts repeat startup within a process from **28 s → <1 ms**.
+- **Tested against a reference** — logits match Hugging Face's `LlamaForCausalLM` on a small random-weight model ([verify_fastlm.py](verify_fastlm.py)), and on the real 1B weights in a one-off 362-token check (relative max difference `5.1e-7`, fp32 on CPU).
+- **Runs on consumer hardware** — **~23 tokens/sec** with a **437 ms** time-to-first-token on a 4 GB laptop GPU, using 2.64 GB of its memory.
+- **Instant warm start** — in-memory model caching cuts repeat startup within a process from **6 s → <1 ms**.
 - **Real Meta weights** — loads official `Llama-3.2-1B/3B-Instruct` safetensors, including sharded 3B checkpoints.
 - **Hardware-aware** — auto-selects CUDA → Apple MPS → CPU, with fp16 mixed precision for ~50% memory savings.
 
@@ -19,19 +19,17 @@ No `transformers.AutoModel` and no `llama.cpp`: grouped-query attention, rotary 
 
 ## Benchmarks
 
-> These numbers were measured before the fixes to RoPE, attention-mask memory, and streaming, and have not been re-measured. Run the benchmark for current results.
-
-Measured on an **NVIDIA RTX 3050 Laptop GPU (4 GB)**, `Llama-3.2-1B-Instruct`, fp16, greedy decode, 200 tokens.
+Median of three runs on an **NVIDIA RTX 3050 Ti Laptop GPU (4 GB)** in the laptop's Silent power mode: `Llama-3.2-1B-Instruct`, fp16, greedy decode, 200 tokens, PyTorch 2.14.1 (CUDA 12.6).
 
 | Metric | Value |
 | --- | --- |
 | Parameters | 1.24 B (1,235,814,400) |
 | Transformer layers | 16 |
-| Decode throughput | **38.8 tok/s** |
-| Time to first token | **740 ms** |
-| Cold load (download cached on disk) | 28.2 s |
+| Decode throughput | **23.4 tok/s** |
+| Time to first token | **437 ms** |
+| Cold load (download cached on disk) | 6.2 s |
 | Warm load (in-memory cache) | **< 1 ms** |
-| Peak GPU memory (fp16) | 3.73 GB |
+| Peak GPU memory (fp16) | 2.64 GB |
 
 Reproduce with:
 

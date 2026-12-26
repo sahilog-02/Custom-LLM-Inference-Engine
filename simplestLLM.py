@@ -34,8 +34,8 @@ class FeedForward(nn.Module):
 def precompute_rope_params(head_dim, theta_base=10_000, context_length=4096, freq_config=None):
     assert head_dim % 2 == 0, "Embedding dimension must be even"
 
-    # Compute the inverse frequencies
-    inv_freq = 1.0 / (theta_base ** (torch.arange(0, head_dim, 2)[: (head_dim // 2)].float() / head_dim))
+    # Compute the inverse frequencies (on CPU even when the model is built on "meta")
+    inv_freq = 1.0 / (theta_base ** (torch.arange(0, head_dim, 2, device="cpu")[: (head_dim // 2)].float() / head_dim))
 
     # Frequency adjustments
     if freq_config is not None:
@@ -61,7 +61,7 @@ def precompute_rope_params(head_dim, theta_base=10_000, context_length=4096, fre
         inv_freq = inv_freq_llama
 
     # Generate position indices
-    positions = torch.arange(context_length)
+    positions = torch.arange(context_length, device="cpu")
 
     # Compute the angles
     angles = positions[:, None] * inv_freq[None, :]  # Shape: (context_length, head_dim // 2)
@@ -404,11 +404,9 @@ def stream_tokens(model, tokenizer, token_ids, context_length, device, max_new_t
         logits = logits[:, -1, :].float()  # float32 for stable sampling
 
         if repetition_penalty != 1.0:
-            for token_id in set(idx[0, -penalty_window:].tolist()):
-                if logits[0, token_id] > 0:
-                    logits[0, token_id] /= repetition_penalty
-                else:
-                    logits[0, token_id] *= repetition_penalty
+            seen = idx[0, -penalty_window:].unique()
+            scores = logits[0, seen]
+            logits[0, seen] = torch.where(scores > 0, scores / repetition_penalty, scores * repetition_penalty)
 
         if top_k is not None:
             v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
