@@ -6,13 +6,10 @@ Modified: added a KV cache, streaming generation, and runtime loading.
 """
 import codecs
 import json
-import os
 
 import torch
 import torch.nn as nn
-from pathlib import Path
 import tiktoken
-from tiktoken.load import load_tiktoken_bpe
 
 
 # =================================================================================
@@ -292,46 +289,62 @@ class Llama3Model(nn.Module):
             block.clear_cache()
 
 # =================================================================================
-# Tokenizer Code from standalone-llama32.ipynb
+# Tokenizer
 # =================================================================================
 
+def byte_decoder():
+    """Undo the printable-character byte encoding used in tokenizer.json."""
+    printable = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    others = [b for b in range(256) if b not in printable]
+    return {chr(b): b for b in printable} | {chr(256 + i): b for i, b in enumerate(others)}
+
 class Tokenizer:
-    def __init__(self, model_path):
-        assert os.path.isfile(model_path), f"Model file {model_path} not found"
-        mergeable_ranks = load_tiktoken_bpe(model_path)
-        self.special_tokens = {
-            "<|begin_of_text|>": 128000,
-            "<|end_of_text|>": 128001,
-            "<|start_header_id|>": 128006,
-            "<|end_header_id|>": 128007,
-            "<|eot_id|>": 128009,
-        }
-        # Add reserved tokens from the notebook
-        self.special_tokens.update({
-            f"<|reserved_{i}|>": 128002 + i for i in range(256) if (128002 + i) not in self.special_tokens.values()
-        })
-        self.model = tiktoken.Encoding(name=Path(model_path).name,
+    special_tokens = {
+        "<|begin_of_text|>": 128000,
+        "<|end_of_text|>": 128001,
+        "<|start_header_id|>": 128006,
+        "<|end_header_id|>": 128007,
+        "<|eom_id|>": 128008,
+        "<|eot_id|>": 128009,
+    }
+
+    def __init__(self, tokenizer_json):
+        with open(tokenizer_json, encoding="utf-8") as f:
+            vocab = json.load(f)["model"]["vocab"]
+        to_byte = byte_decoder()
+        # Llama 3 numbers its tokens in merge order, so ids double as BPE ranks
+        ranks = {bytes(to_byte[c] for c in token): i for token, i in vocab.items()}
+        special = dict(self.special_tokens)
+        special.update({f"<|reserved_{i}|>": i for i in range(128000, 128256)
+                        if i not in self.special_tokens.values()})
+        self.model = tiktoken.Encoding(
+            name="llama3",
             pat_str=r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            mergeable_ranks=mergeable_ranks, special_tokens=self.special_tokens)
+            mergeable_ranks=ranks, special_tokens=special)
 
-    def encode(self, text, bos=True, eos=False):
-        tokens = [self.special_tokens["<|begin_of_text|>"]] if bos else []
-        # Allow the Llama special tokens (chat template uses <|begin_of_text|>,
-        # <|start_header_id|>, <|eot_id|>, ...). Without this, tiktoken rejects
-        # any text containing them. Plain prompts are unaffected.
-        tokens += self.model.encode(text, allowed_special=set(self.special_tokens.keys()))
-        if eos:
-            tokens.append(self.special_tokens["<|end_of_text|>"])
-        return tokens
+    def encode(self, text):
+        """Encode text; special-token names in it are treated as ordinary text."""
+        return self.model.encode(text, disallowed_special=())
 
-    def decode(self, tokens):
-        return self.model.decode(tokens)
+    def encode_prompt(self, text):
+        return [self.special_tokens["<|begin_of_text|>"]] + self.encode(text)
+
+    def encode_chat(self, messages):
+        """Encode {"role", "content"} messages and open the assistant's reply."""
+        def header(role):
+            return [self.special_tokens["<|start_header_id|>"], *self.encode(role),
+                    self.special_tokens["<|end_header_id|>"], *self.encode("\n\n")]
+        ids = [self.special_tokens["<|begin_of_text|>"]]
+        for m in messages:
+            ids += header(m["role"]) + self.encode(m["content"].strip())
+            ids.append(self.special_tokens["<|eot_id|>"])
+        return ids + header("assistant")
 
     def token_bytes(self, token_id):
         return self.model.decode_single_token_bytes(token_id)
 
 # =================================================================================
-# Main Wrapper Class
+# Config and generation
 # =================================================================================
 
 def load_hf_config(model_name):
@@ -363,15 +376,15 @@ def build_config(hf_config, context_length, dtype):
         },
     }
 
-STOP_TOKENS = ("<|end_of_text|>", "<|eot_id|>", "<|start_header_id|>", "<|end_header_id|>")
+STOP_TOKENS = ("<|end_of_text|>", "<|eom_id|>", "<|eot_id|>",
+               "<|start_header_id|>", "<|end_header_id|>")
 
-def stream_tokens(model, tokenizer, prompt, context_length, device, max_new_tokens=50,
+def stream_tokens(model, tokenizer, token_ids, context_length, device, max_new_tokens=50,
                   temperature=0.0, top_k=None, repetition_penalty=1.1, use_kv_cache=True):
     """Yield one string per generated token.
 
     A string is empty while a multi-byte character is still incomplete.
     """
-    token_ids = tokenizer.encode(prompt, bos=False, eos=False)
     if len(token_ids) >= context_length:
         raise ValueError(f"Prompt is {len(token_ids)} tokens, but the context length is "
                          f"{context_length} and must leave room for a reply.")
@@ -428,149 +441,3 @@ def stream_tokens(model, tokenizer, prompt, context_length, device, max_new_toke
 
     if use_kv_cache:
         model.clear_cache()
-
-class SimplestLLM:
-    @staticmethod
-    def _select_device():
-        if torch.cuda.is_available():
-            device = torch.device("cuda")
-            print(f"Using CUDA for acceleration: {torch.cuda.get_device_name(0)}")
-        elif torch.backends.mps.is_available():
-            device = torch.device("mps")
-            print("Using Apple MPS for acceleration")
-        else:
-            device = torch.device("cpu")
-            print("Using CPU")
-        return device
-
-    def __init__(self, model_name="meta-llama/Llama-3.2-1B-Instruct", context_length=4096, use_float16=True):
-        self.device = self._select_device()
-        
-        self.use_float16 = use_float16 and self.device.type != 'cpu'
-        self.dtype = torch.float16 if self.use_float16 else torch.float32
-        
-        if self.use_float16:
-            print("Using float16 for memory efficiency and speed")
-        else:
-            print("Using float32 for maximum precision")
-        
-        print(f"Setting context length to {context_length} tokens")
-        self.config = build_config(load_hf_config(model_name), context_length, self.dtype)
-
-        # Instantiate and load on CPU first to avoid CUDA peak-memory spikes.
-        self.model = Llama3Model(self.config)
-        
-        # No need for additional .half() call since dtype is already set in config
-        
-        # Load weights using the same method as the notebook
-        print("Loading weights...")
-        from safetensors.torch import load_file
-        from huggingface_hub import hf_hub_download
-        
-        # Download the weights file
-        weights_file = hf_hub_download(
-            repo_id=model_name,
-            filename="model.safetensors",
-            local_dir=f"./{model_name.replace('/', '_')}"
-        )
-        combined_weights = load_file(weights_file)
-        
-        # Load weights using the custom mapping function
-        self._load_weights_into_llama(self.model, self.config, combined_weights)
-        del combined_weights  # free up memory
-
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
-
-        self.model.to(self.device)
-        
-        self.model.eval() # Set to evaluation mode
-        print("Model and weights loaded successfully.")
-        
-        # Setup tokenizer
-        tokenizer_file_path = hf_hub_download(repo_id=model_name, filename="original/tokenizer.model",
-                                             local_dir=f"./{model_name.replace('/', '_')}")
-        self.tokenizer = Tokenizer(tokenizer_file_path)
-
-    def _assign(self, left, right, tensor_name="unknown"):
-        if left.shape != right.shape:
-            raise ValueError(f"Shape mismatch in tensor '{tensor_name}'. Left: {left.shape}, Right: {right.shape}")
-
-        target_dtype = left.dtype if left.is_floating_point() else None
-        if isinstance(right, torch.Tensor):
-            tensor = right.clone().detach()
-        else:
-            tensor = torch.tensor(right)
-
-        if target_dtype is not None:
-            tensor = tensor.to(dtype=target_dtype)
-        return torch.nn.Parameter(tensor.to(device=left.device))
-
-    def _load_weights_into_llama(self, model, param_config, params):
-        model.tok_emb.weight = self._assign(model.tok_emb.weight, params["model.embed_tokens.weight"], "model.embed_tokens.weight")
-
-        for l in range(param_config["n_layers"]):
-            # Load attention weights
-            model.trf_blocks[l].att.W_query.weight = self._assign(
-                model.trf_blocks[l].att.W_query.weight,
-                params[f"model.layers.{l}.self_attn.q_proj.weight"],
-                f"model.layers.{l}.self_attn.q_proj.weight"
-            )
-            model.trf_blocks[l].att.W_key.weight = self._assign(
-                model.trf_blocks[l].att.W_key.weight,
-                params[f"model.layers.{l}.self_attn.k_proj.weight"],
-                f"model.layers.{l}.self_attn.k_proj.weight"
-            )
-            model.trf_blocks[l].att.W_value.weight = self._assign(
-                model.trf_blocks[l].att.W_value.weight,
-                params[f"model.layers.{l}.self_attn.v_proj.weight"],
-                f"model.layers.{l}.self_attn.v_proj.weight"
-            )
-            model.trf_blocks[l].att.out_proj.weight = self._assign(
-                model.trf_blocks[l].att.out_proj.weight,
-                params[f"model.layers.{l}.self_attn.o_proj.weight"],
-                f"model.layers.{l}.self_attn.o_proj.weight"
-            )
-            model.trf_blocks[l].norm1.weight = self._assign(
-                model.trf_blocks[l].norm1.weight,
-                params[f"model.layers.{l}.input_layernorm.weight"],
-                f"model.layers.{l}.input_layernorm.weight"
-            )
-
-            # Load FeedForward weights
-            model.trf_blocks[l].ff.fc1.weight = self._assign(
-                model.trf_blocks[l].ff.fc1.weight,
-                params[f"model.layers.{l}.mlp.gate_proj.weight"],
-                f"model.layers.{l}.mlp.gate_proj.weight"
-            )
-            model.trf_blocks[l].ff.fc2.weight = self._assign(
-                model.trf_blocks[l].ff.fc2.weight,
-                params[f"model.layers.{l}.mlp.up_proj.weight"],
-                f"model.layers.{l}.mlp.up_proj.weight"
-            )
-            model.trf_blocks[l].ff.fc3.weight = self._assign(
-                model.trf_blocks[l].ff.fc3.weight,
-                params[f"model.layers.{l}.mlp.down_proj.weight"],
-                f"model.layers.{l}.mlp.down_proj.weight"
-            )
-            model.trf_blocks[l].norm2.weight = self._assign(
-                model.trf_blocks[l].norm2.weight,
-                params[f"model.layers.{l}.post_attention_layernorm.weight"],
-                f"model.layers.{l}.post_attention_layernorm.weight"
-            )
-
-        # Load output layer weights
-        model.final_norm.weight = self._assign(model.final_norm.weight, params["model.norm.weight"], "model.norm.weight")
-
-        if "lm_head.weight" in params.keys():
-            model.out_head.weight = self._assign(model.out_head.weight, params["lm_head.weight"], "lm_head.weight")
-        else:
-            model.out_head.weight = model.tok_emb.weight
-            print("Model uses weight tying.")
-
-    def generate(self, prompt, max_new_tokens=50, temperature=0.0, top_k=None, repetition_penalty=1.1, use_kv_cache=True):
-        yield from stream_tokens(
-            self.model, self.tokenizer, prompt, self.config["context_length"], self.device,
-            max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
-            repetition_penalty=repetition_penalty, use_kv_cache=use_kv_cache,
-        )

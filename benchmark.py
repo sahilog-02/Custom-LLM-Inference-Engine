@@ -1,9 +1,8 @@
 """Measure load time, latency, throughput, and peak GPU memory."""
 import time
 import torch
-from fast_llm import FastLLM
+from fast_llm import DEFAULT_MODEL as MODEL, FastLLM
 
-MODEL = "meta-llama/Llama-3.2-1B-Instruct"
 CTX = 4096
 
 

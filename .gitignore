@@ -1,5 +1,5 @@
 # Downloaded model weights
-meta-llama_*/
+*_Llama-*/
 *.safetensors
 
 __pycache__/

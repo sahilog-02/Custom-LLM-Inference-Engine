@@ -47,13 +47,17 @@ python benchmark.py
 pip install -r requirements.txt
 ```
 
-Llama 3.2 is a gated model. Request access on the [model page](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct), then authenticate once:
+The default PyTorch package for Windows is CPU-only. For an NVIDIA GPU, first install the CUDA build using the command from [pytorch.org](https://pytorch.org/get-started/locally/).
+
+Weights (about 2.5 GB for 1B) download automatically on first run into the project folder. There are two sources:
+
+- **Meta's official repo (default).** Request access on the [model page](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct), then run `hf auth login` once.
+- **A public copy, no login.** Set `FASTLM_MODEL` to use [Unsloth's upload](https://huggingface.co/unsloth/Llama-3.2-1B-Instruct). The same Llama 3.2 license applies.
 
 ```bash
-hf auth login
+export FASTLM_MODEL=unsloth/Llama-3.2-1B-Instruct      # macOS / Linux
+$env:FASTLM_MODEL = "unsloth/Llama-3.2-1B-Instruct"    # Windows PowerShell
 ```
-
-Weights download automatically on first run and are cached to `./meta-llama_Llama-3.2-1B-Instruct/`.
 
 ---
 
@@ -72,6 +76,8 @@ Prompt: Hello Llama, how are you?
 FastLM: I'm doing well, thanks for asking! ...
 ```
 
+The chat remembers the conversation and drops the oldest messages when the context window fills up.
+
 ### Python API
 
 ```python
@@ -79,7 +85,7 @@ from fast_llm import FastLLM
 
 # First call loads + caches the model; every later call in the same
 # process is instant.
-model = FastLLM("meta-llama/Llama-3.2-1B-Instruct", use_float16=True)
+model = FastLLM()
 
 prompt = "Explain how a transformer works."
 print(prompt, end="")
@@ -96,6 +102,8 @@ for token in model.generate(
     print(token, end="", flush=True)
 ```
 
+With `chat=True`, `prompt` can also be a list of `{"role": ..., "content": ...}` messages.
+
 `generate()` is a streaming generator — it yields decoded token strings one at a time and stops on any end-of-turn special token. A string is empty while a multi-byte character such as an emoji is still incomplete. A prompt that doesn't fit in `context_length` raises `ValueError`.
 
 ---
@@ -110,7 +118,7 @@ The Llama 3.2 decoder stack:
 | Positional encoding | Rotary Position Embeddings (RoPE) with Llama 3.2 frequency scaling/smoothing |
 | Feed-forward | SwiGLU (`silu(gate) * up → down`) |
 | Normalization | `nn.RMSNorm` (pre-norm), with weight tying on the output head |
-| Tokenizer | tiktoken BPE loaded from Meta's `tokenizer.model` + Llama 3 special tokens |
+| Tokenizer | tiktoken BPE built from the model's `tokenizer.json` + Llama 3 special tokens |
 | Precision | fp16 on GPU, fp32 on CPU |
 
 Inference uses the standard two-phase loop: a **prefill** pass over the full prompt, then single-token **decode** steps that read and append to the KV cache. RoPE tables are computed once at startup, and the causal mask is built per forward pass at the size it needs.
@@ -122,7 +130,7 @@ fastLM/
 ├── simplestLLM.py        # The model: GQA, RoPE, SwiGLU, RMSNorm, tokenizer, KV cache
 ├── fast_llm.py           # FastLLM runtime: weight loading, in-memory cache, streaming, chat
 ├── chat_fastlm.py        # Interactive chat REPL
-├── verify_fastlm.py      # Correctness suite (Hugging Face comparison, KV cache, streaming, CUDA)
+├── verify_fastlm.py      # Correctness suite (Hugging Face comparison, KV cache, streaming, chat, CUDA)
 ├── benchmark.py          # Performance benchmark
 └── requirements.txt
 ```
@@ -142,13 +150,14 @@ The suite checks:
 - **KV-cache equivalence** — cached single-token decode reproduces a full forward pass (`max_diff < 1e-4`).
 - **Hugging Face equivalence** — logits match `LlamaForCausalLM` with the same random weights (relative `max_diff < 1e-4`; observed `9.3e-7` on CPU).
 - **Generation** — same greedy tokens with and without the KV cache, overlong prompts rejected, and multi-byte characters streamed intact.
+- **Chat** — message encoding, and trimming of long conversations.
 - **CUDA forward** in fp16 (skipped automatically if no GPU is present).
 
 ---
 
 ## Design notes
 
-- **Why two model classes?** `simplestLLM.py` holds the pure, readable architecture; `fast_llm.py` (`FastLLM`) wraps it with the caching, sharded-weight, streaming, and chat-template machinery that makes it pleasant to actually use.
+- **Why two files?** `simplestLLM.py` holds the readable architecture, tokenizer, and generation loop; `fast_llm.py` (`FastLLM`) wraps it with the caching, sharded-weight, streaming, and chat-template machinery that makes it pleasant to actually use.
 - **In-memory caching** is keyed on `(model_name, context_length, dtype)`, so switching configs loads a fresh model while identical configs return instantly.
 - **RoPE theta** stays at the trained value for every `context_length`, because the weights depend on it.
 
@@ -156,7 +165,7 @@ The suite checks:
 
 ## Acknowledgements
 
-The model and tokenizer code in `simplestLLM.py` is adapted from [`standalone-llama32.ipynb`](https://github.com/rasbt/LLMs-from-scratch/blob/main/ch05/07_gpt_to_llama/standalone-llama32.ipynb) by Sebastian Raschka (Copyright 2023-2026 Sebastian Raschka, Apache 2.0). This project adds the KV cache, streaming generation, model loading and caching runtime, chat REPL, tests, and benchmark.
+The model code in `simplestLLM.py` is adapted from [`standalone-llama32.ipynb`](https://github.com/rasbt/LLMs-from-scratch/blob/main/ch05/07_gpt_to_llama/standalone-llama32.ipynb) by Sebastian Raschka (Copyright 2023-2026 Sebastian Raschka, Apache 2.0). This project adds the KV cache, streaming generation, model loading and caching runtime, chat REPL, tests, and benchmark.
 
 - [Build a Large Language Model From Scratch](http://mng.bz/orYv) — Sebastian Raschka
 - [Llama 3.2 Model Card](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct)

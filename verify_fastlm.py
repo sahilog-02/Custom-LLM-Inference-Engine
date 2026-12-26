@@ -1,9 +1,12 @@
 import argparse
+import json
 import math
+import os
+import tempfile
 
 import torch
 
-from simplestLLM import Llama3Model, build_config, stream_tokens
+from simplestLLM import Llama3Model, Tokenizer, build_config, byte_decoder, stream_tokens
 
 
 def tiny_config():
@@ -95,10 +98,7 @@ def check_matches_hugging_face():
 class StubTokenizer:
     """Token ids are raw bytes; stop tokens sit outside the byte range."""
     special_tokens = {"<|end_of_text|>": 256, "<|eot_id|>": 257,
-                      "<|start_header_id|>": 258, "<|end_header_id|>": 259}
-
-    def encode(self, text, bos=False, eos=False):
-        return list(text.encode("utf-8"))
+                      "<|start_header_id|>": 258, "<|end_header_id|>": 259, "<|eom_id|>": 259}
 
     def token_bytes(self, token_id):
         return bytes([token_id])
@@ -117,7 +117,7 @@ def check_generation_with_and_without_cache():
     runs = []
     for use_kv_cache in (True, False):
         chosen.clear()
-        list(stream_tokens(model, Recorder(), "hello", 32, "cpu", max_new_tokens=20,
+        list(stream_tokens(model, Recorder(), list(b"hello"), 32, "cpu", max_new_tokens=20,
                            use_kv_cache=use_kv_cache))
         runs.append(list(chosen))
     assert len(runs[0]) > 5, "generation stopped too early to compare"
@@ -128,7 +128,7 @@ def check_generation_with_and_without_cache():
 def check_long_prompt_is_rejected():
     model = Llama3Model({**tiny_config(), "vocab_size": 260}).eval()
     try:
-        list(stream_tokens(model, StubTokenizer(), "x" * 16, 16, "cpu"))
+        list(stream_tokens(model, StubTokenizer(), list(b"x" * 16), 16, "cpu"))
     except ValueError:
         print("PASS overlong prompt rejected")
     else:
@@ -151,10 +151,42 @@ def check_streams_multibyte_text():
             self.step += 1
             return logits
 
-    out = "".join(stream_tokens(Scripted(), StubTokenizer(), "a", 64, "cpu",
+    out = "".join(stream_tokens(Scripted(), StubTokenizer(), list(b"a"), 64, "cpu",
                                 max_new_tokens=50, repetition_penalty=1.0))
     assert out == text + "\ufffd", f"bad streaming output: {out!r}"
     print("PASS multi-byte characters stream correctly")
+
+
+def byte_tokenizer():
+    """A real Tokenizer whose vocabulary is just the 256 single bytes."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "tokenizer.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"model": {"vocab": {c: b for c, b in byte_decoder().items()}}}, f)
+        return Tokenizer(path)
+
+
+def check_chat_encoding():
+    tok = byte_tokenizer()
+    text = "नमस्ते 🙂 <|eot_id|>"
+    ids = tok.encode_chat([{"role": "user", "content": text}])
+    header = lambda role: [128006, *role.encode(), 128007, 10, 10]
+    # The <|eot_id|> typed by the user must stay plain text
+    assert ids == [128000, *header("user"), *text.encode("utf-8"), 128009, *header("assistant")]
+    print("PASS chat encoding")
+
+
+def check_chat_history_is_trimmed():
+    import chat_fastlm
+
+    class Model:
+        encode = staticmethod(lambda history, chat: "".join(m["content"] for m in history))
+
+    turn = lambda i: {"content": f"{i}" * 1500}
+    history = [turn(i) for i in range(5)]
+    chat_fastlm.trim_history(Model, history)
+    assert history == [turn(4)], "should keep only the latest message"
+    print("PASS chat history trimmed")
 
 
 def check_cuda_tiny_forward():
@@ -195,6 +227,8 @@ def run_local_checks():
     check_generation_with_and_without_cache()
     check_long_prompt_is_rejected()
     check_streams_multibyte_text()
+    check_chat_encoding()
+    check_chat_history_is_trimmed()
     check_cuda_tiny_forward()
     print("All local checks passed.")
 
@@ -203,22 +237,14 @@ def run_real_generation():
     from fast_llm import FastLLM
 
     model = FastLLM(
-        "meta-llama/Llama-3.2-1B-Instruct",
         context_length=128,
         use_float16=True,
     )
     prompt = "The capital of France is"
-    print(prompt, end="", flush=True)
-    for token in model.generate(
-        prompt,
-        max_new_tokens=20,
-        temperature=0.0,
-        top_k=None,
-        repetition_penalty=1.0,
-        use_kv_cache=True,
-    ):
-        print(token, end="", flush=True)
-    print()
+    text = "".join(model.generate(prompt, max_new_tokens=20, repetition_penalty=1.0))
+    print(prompt + text)
+    assert "Paris" in text, "expected the real model to answer Paris"
+    print("PASS real generation")
 
 
 def main():
@@ -226,7 +252,7 @@ def main():
     parser.add_argument(
         "--real",
         action="store_true",
-        help="Run a real Llama 3.2 1B generation check. Downloads gated model files.",
+        help="Run a real Llama 3.2 1B generation check. Downloads the model files.",
     )
     args = parser.parse_args()
 

@@ -1,8 +1,12 @@
+import os
 import time
 
 import torch
 
 from simplestLLM import Llama3Model, Tokenizer, build_config, load_hf_config, stream_tokens
+
+DEFAULT_MODEL = os.environ.get("FASTLM_MODEL", "meta-llama/Llama-3.2-1B-Instruct")
+SYSTEM_PROMPT = {"role": "system", "content": "You are a helpful assistant. Answer clearly and concisely."}
 
 class FastLLM:
     """
@@ -23,7 +27,7 @@ class FastLLM:
             print("Using CPU")
         return device
     
-    def __init__(self, model_name="meta-llama/Llama-3.2-1B-Instruct", context_length=4096, use_float16=True, force_reload=False):
+    def __init__(self, model_name=DEFAULT_MODEL, context_length=4096, use_float16=True, force_reload=False):
         self.model_name = model_name
         self.context_length = context_length
         self.use_float16 = use_float16
@@ -33,7 +37,7 @@ class FastLLM:
         
         # Check if model is already loaded in memory
         if cache_key in FastLLM._cached_models and not force_reload:
-            print("⚡ Using cached model - instant startup!")
+            print("Using cached model - instant startup!")
             cached_data = FastLLM._cached_models[cache_key]
             self.model = cached_data['model']
             self.tokenizer = cached_data['tokenizer']
@@ -42,7 +46,7 @@ class FastLLM:
             self.dtype = cached_data['dtype']
             return
         
-        print("🔄 Loading model for the first time (this will be cached)...")
+        print("Loading model for the first time (this will be cached)...")
         start_time = time.time()
         
         # Set up device
@@ -68,7 +72,7 @@ class FastLLM:
         }
         
         load_time = time.time() - start_time
-        print(f"✅ Model loaded and cached in {load_time:.2f}s (next startup will be instant!)")
+        print(f"Model loaded and cached in {load_time:.2f}s (next startup will be instant!)")
     
     def _load_model_and_tokenizer(self):
         """Load model and tokenizer (only called on first load)"""
@@ -132,7 +136,7 @@ class FastLLM:
         
         tokenizer_file_path = hf_hub_download(
             repo_id=self.model_name, 
-            filename="original/tokenizer.model",
+            filename="tokenizer.json",
             local_dir=f"./{self.model_name.replace('/', '_')}"
         )
         self.tokenizer = Tokenizer(tokenizer_file_path)
@@ -215,20 +219,18 @@ class FastLLM:
         else:
             model.out_head.weight = model.tok_emb.weight
     
-    def _format_chat_prompt(self, prompt):
-        return (
-            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
-            "You are a helpful assistant. Answer clearly and concisely."
-            "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"
-            f"{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-        )
+    def encode(self, prompt, chat=False):
+        """Token ids for a plain prompt, or for a chat given as a string or message list."""
+        if not chat:
+            return self.tokenizer.encode_prompt(prompt)
+        if isinstance(prompt, str):
+            prompt = [{"role": "user", "content": prompt}]
+        return self.tokenizer.encode_chat([SYSTEM_PROMPT, *prompt])
 
     def generate(self, prompt, max_new_tokens=50, temperature=0.0, top_k=None, repetition_penalty=1.1, use_kv_cache=True, chat=False):
         """Generate text with the cached model - instant startup!"""
-        if chat:
-            prompt = self._format_chat_prompt(prompt)
         yield from stream_tokens(
-            self.model, self.tokenizer, prompt, self.config["context_length"], self.device,
+            self.model, self.tokenizer, self.encode(prompt, chat), self.config["context_length"], self.device,
             max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
             repetition_penalty=repetition_penalty, use_kv_cache=use_kv_cache,
         )
@@ -237,7 +239,7 @@ class FastLLM:
     def clear_cache(cls):
         """Clear all cached models to free memory"""
         cls._cached_models.clear()
-        print("🗑️  Model cache cleared")
+        print("Model cache cleared")
     
     @classmethod
     def list_cached_models(cls):
