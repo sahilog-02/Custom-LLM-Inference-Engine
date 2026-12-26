@@ -7,7 +7,7 @@ def main():
     try:
         model = FastLLM(
             "meta-llama/Llama-3.2-1B-Instruct",
-            context_length=128,
+            context_length=4096,
             use_float16=True,
         )
     except Exception:
@@ -25,16 +25,19 @@ def main():
             break
 
         print("FastLM: ", end="", flush=True)
-        for token in model.generate(
-            prompt,
-            max_new_tokens=100,
-            temperature=0.5,
-            top_k=10,
-            repetition_penalty=1.5,
-            use_kv_cache=True,
-            chat=True,
-        ):
-            print(token, end="", flush=True)
+        try:
+            for token in model.generate(
+                prompt,
+                max_new_tokens=100,
+                temperature=0.5,
+                top_k=10,
+                repetition_penalty=1.5,
+                use_kv_cache=True,
+                chat=True,
+            ):
+                print(token, end="", flush=True)
+        except ValueError as e:  # prompt too long
+            print(e, end="")
         print("\n")
 
 

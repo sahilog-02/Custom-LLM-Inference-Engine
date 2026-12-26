@@ -1,7 +1,15 @@
+"""Llama 3.2 in PyTorch: model, tokenizer, and token streaming.
+
+The model and tokenizer are adapted from standalone-llama32.ipynb in
+https://github.com/rasbt/LLMs-from-scratch by Sebastian Raschka (Apache 2.0).
+Modified: added a KV cache, streaming generation, and runtime loading.
+"""
+import codecs
+import json
+import os
+
 import torch
 import torch.nn as nn
-from transformers import  AutoConfig
-import os
 from pathlib import Path
 import tiktoken
 from tiktoken.load import load_tiktoken_bpe
@@ -99,12 +107,11 @@ class SharedBuffers:
 
         if key not in SharedBuffers._buffers:
             # Create or fetch the buffers
-            mask = torch.triu(torch.ones(context_length, context_length), diagonal=1)
             cos, sin = precompute_rope_params(head_dim, rope_base, context_length, freq_config)
             if dtype is not None:
                 cos = cos.to(dtype)
                 sin = sin.to(dtype)
-            SharedBuffers._buffers[key] = (mask, cos, sin)
+            SharedBuffers._buffers[key] = (cos, sin)
 
         return SharedBuffers._buffers[key]
 
@@ -134,9 +141,7 @@ class GroupedQueryAttention(nn.Module):
         self.out_proj = nn.Linear(d_out, d_out, bias=False, dtype=dtype)
 
         # Fetch buffers using SharedBuffers
-        mask, cos, sin = SharedBuffers.get_buffers(context_length, self.head_dim, rope_base, rope_config, dtype)
-        self.register_buffer("mask", mask)
-
+        cos, sin = SharedBuffers.get_buffers(context_length, self.head_dim, rope_base, rope_config, dtype)
         self.register_buffer("cos", cos)
         self.register_buffer("sin", sin)
         
@@ -201,15 +206,11 @@ class GroupedQueryAttention(nn.Module):
         # Compute scaled dot-product attention
         attn_scores = queries @ keys.transpose(2, 3)  # Dot product for each head
 
-        # Apply causal mask
+        # Apply causal mask; a single cached token has no future positions to hide
         seq_len = keys.shape[2]
-        if use_kv_cache and cache_position is not None:
-            # For cached generation, only mask future positions
-            mask_bool = self.mask.bool()[cache_position:cache_position+num_tokens, :seq_len]
-        else:
-            mask_bool = self.mask.bool()[:num_tokens, :seq_len]
-
-        attn_scores.masked_fill_(mask_bool, -torch.inf)
+        if num_tokens > 1:
+            mask = torch.ones(num_tokens, seq_len, dtype=torch.bool, device=x.device)
+            attn_scores.masked_fill_(mask.triu(seq_len - num_tokens + 1), -torch.inf)
 
         attn_weights = torch.softmax(attn_scores / (self.head_dim ** 0.5), dim=-1)
 
@@ -326,14 +327,107 @@ class Tokenizer:
     def decode(self, tokens):
         return self.model.decode(tokens)
 
+    def token_bytes(self, token_id):
+        return self.model.decode_single_token_bytes(token_id)
+
 # =================================================================================
 # Main Wrapper Class
 # =================================================================================
 
-def rescale_theta(theta_old, context_length_old, context_length_new):
-    scaling_factor = context_length_new / context_length_old
-    theta_new = theta_old * scaling_factor
-    return theta_new
+def load_hf_config(model_name):
+    from huggingface_hub import hf_hub_download
+    path = hf_hub_download(repo_id=model_name, filename="config.json",
+                           local_dir=f"./{model_name.replace('/', '_')}")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+def build_config(hf_config, context_length, dtype):
+    """Map a Llama 3.2 config.json to the model config."""
+    rope = hf_config["rope_scaling"]
+    return {
+        "vocab_size": hf_config["vocab_size"],
+        "context_length": context_length,
+        "emb_dim": hf_config["hidden_size"],
+        "n_heads": hf_config["num_attention_heads"],
+        "n_layers": hf_config["num_hidden_layers"],
+        "hidden_dim": hf_config["intermediate_size"],
+        "n_kv_groups": hf_config["num_key_value_heads"],
+        # Must stay at the trained value, whatever the context length
+        "rope_base": hf_config["rope_theta"],
+        "dtype": dtype,
+        "rope_freq": {
+            "factor": rope["factor"],
+            "low_freq_factor": rope["low_freq_factor"],
+            "high_freq_factor": rope["high_freq_factor"],
+            "original_context_length": rope["original_max_position_embeddings"],
+        },
+    }
+
+STOP_TOKENS = ("<|end_of_text|>", "<|eot_id|>", "<|start_header_id|>", "<|end_header_id|>")
+
+def stream_tokens(model, tokenizer, prompt, context_length, device, max_new_tokens=50,
+                  temperature=0.0, top_k=None, repetition_penalty=1.1, use_kv_cache=True):
+    """Yield one string per generated token.
+
+    A string is empty while a multi-byte character is still incomplete.
+    """
+    token_ids = tokenizer.encode(prompt, bos=False, eos=False)
+    if len(token_ids) >= context_length:
+        raise ValueError(f"Prompt is {len(token_ids)} tokens, but the context length is "
+                         f"{context_length} and must leave room for a reply.")
+    idx = torch.tensor(token_ids, dtype=torch.long, device=device).unsqueeze(0)
+    stop_ids = {tokenizer.special_tokens[t] for t in STOP_TOKENS}
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    penalty_window = 64
+
+    if use_kv_cache:
+        model.clear_cache()
+
+    # Prefill: run the full prompt
+    with torch.no_grad():
+        logits = model(idx, use_kv_cache=use_kv_cache)
+
+    for step in range(max_new_tokens):
+        logits = logits[:, -1, :].float()  # float32 for stable sampling
+
+        if repetition_penalty != 1.0:
+            for token_id in set(idx[0, -penalty_window:].tolist()):
+                if logits[0, token_id] > 0:
+                    logits[0, token_id] /= repetition_penalty
+                else:
+                    logits[0, token_id] *= repetition_penalty
+
+        if top_k is not None:
+            v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+            logits[logits < v[:, [-1]]] = -float('Inf')
+
+        if temperature > 0.0:
+            probs = torch.softmax(logits / temperature, dim=-1)
+            idx_next = torch.multinomial(probs, num_samples=1)
+        else:
+            idx_next = torch.argmax(logits, dim=-1, keepdim=True)
+
+        if idx_next.item() in stop_ids:
+            break
+        yield decoder.decode(tokenizer.token_bytes(idx_next.item()))
+
+        idx = torch.cat((idx, idx_next), dim=1)
+        if idx.shape[1] >= context_length or step == max_new_tokens - 1:
+            break
+
+        # Decode: one new token with the cache, the whole sequence without it
+        with torch.no_grad():
+            if use_kv_cache:
+                logits = model(idx_next, use_kv_cache=True, cache_position=idx.shape[1] - 1)
+            else:
+                logits = model(idx)
+
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        yield tail
+
+    if use_kv_cache:
+        model.clear_cache()
 
 class SimplestLLM:
     @staticmethod
@@ -360,40 +454,9 @@ class SimplestLLM:
         else:
             print("Using float32 for maximum precision")
         
-        # Get config from Hugging Face
-        hf_config = AutoConfig.from_pretrained(model_name).to_dict()
-
-        # Allow configurable context length
         print(f"Setting context length to {context_length} tokens")
-        
-        # Correctly rescale RoPE theta based on the new context length
-        rope_base = rescale_theta(
-            theta_old=hf_config["rope_theta"],
-            context_length_old=hf_config["max_position_embeddings"],
-            context_length_new=context_length
-        )
+        self.config = build_config(load_hf_config(model_name), context_length, self.dtype)
 
-        # Create our local config with proper dtype
-        target_dtype = self.dtype
-        
-        self.config = {
-            "vocab_size": hf_config["vocab_size"],
-            "context_length": context_length,
-            "emb_dim": hf_config["hidden_size"],
-            "n_heads": hf_config["num_attention_heads"],
-            "n_layers": hf_config["num_hidden_layers"],
-            "hidden_dim": hf_config["intermediate_size"],
-            "n_kv_groups": hf_config["num_key_value_heads"],
-            "rope_base": rope_base,
-            "dtype": target_dtype,  # Add dtype to config
-            "rope_freq": {
-                 "factor": hf_config["rope_scaling"]["factor"],
-                 "low_freq_factor": hf_config["rope_scaling"]["low_freq_factor"],
-                 "high_freq_factor": hf_config["rope_scaling"]["high_freq_factor"],
-                 "original_context_length": hf_config["rope_scaling"]["original_max_position_embeddings"],
-            }
-        }
-        
         # Instantiate and load on CPU first to avoid CUDA peak-memory spikes.
         self.model = Llama3Model(self.config)
         
@@ -506,90 +569,8 @@ class SimplestLLM:
             print("Model uses weight tying.")
 
     def generate(self, prompt, max_new_tokens=50, temperature=0.0, top_k=None, repetition_penalty=1.1, use_kv_cache=True):
-        # Use simple text completion without chat tokens
-        token_ids = self.tokenizer.encode(prompt, bos=False, eos=False)
-        idx = torch.tensor(token_ids, dtype=torch.long, device=self.device).unsqueeze(0)
-        
-        # Clear any existing cache
-        if use_kv_cache:
-            self.model.clear_cache()
-        
-        # First forward pass with full prompt - this is the prefill phase
-        with torch.no_grad():
-            logits = self.model(idx, use_kv_cache=use_kv_cache, cache_position=None)
-        
-        # Get logits for the last token and convert to appropriate dtype for sampling
-        if self.use_float16:
-            logits = logits[:, -1, :].float()  # Convert to float32 for numerical stability in sampling
-        else:
-            logits = logits[:, -1, :]
-        
-        # Pre-compute repetition penalty tokens window
-        penalty_window = 64
-        
-        # Generate tokens one by one using KV cache
-        for step in range(max_new_tokens):
-            # Apply repetition penalty more efficiently
-            if repetition_penalty != 1.0 and idx.shape[1] > 1:
-                # Only get the last penalty_window tokens
-                start_idx = max(0, idx.shape[1] - penalty_window)
-                penalty_tokens = idx[0, start_idx:].tolist()
-                unique_tokens = set(penalty_tokens)
-                
-                # Apply penalty in a vectorized way
-                for token_id in unique_tokens:
-                    if logits[0, token_id] > 0:
-                        logits[0, token_id] /= repetition_penalty
-                    else:
-                        logits[0, token_id] *= repetition_penalty
-            
-            # Apply top-k filtering
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float('Inf')
-
-            # Sample next token
-            if temperature > 0.0:
-                probs = torch.softmax(logits / temperature, dim=-1)
-                idx_next = torch.multinomial(probs, num_samples=1)
-            else:
-                idx_next = torch.argmax(logits, dim=-1, keepdim=True)
-            
-            # Check for special tokens that should stop generation
-            token_id = idx_next.item()
-            if token_id in [
-                self.tokenizer.special_tokens.get("<|end_of_text|>", -1),
-                self.tokenizer.special_tokens.get("<|eot_id|>", -1),
-                self.tokenizer.special_tokens.get("<|start_header_id|>", -1),
-                self.tokenizer.special_tokens.get("<|end_header_id|>", -1)
-            ]:
-                break
-            
-            # Decode and yield the token
-            token_text = self.tokenizer.decode([idx_next.item()])
-            yield token_text
-            
-            # Append to sequence
-            idx = torch.cat((idx, idx_next), dim=1)
-            
-            # Check if we've exceeded context length
-            if idx.shape[1] >= self.config['context_length']:
-                print(f"\nReached maximum context length of {self.config['context_length']} tokens")
-                break
-            
-            # Forward pass for next token using KV cache - this is the decode phase
-            if step < max_new_tokens - 1:  # Don't compute on last iteration
-                with torch.no_grad():
-                    # Pass the single new token and correct cache position
-                    logits = self.model(idx_next, use_kv_cache=use_kv_cache, 
-                                      cache_position=idx.shape[1]-1)
-                
-                # Convert to appropriate dtype for sampling
-                if self.use_float16:
-                    logits = logits[:, -1, :].float()
-                else:
-                    logits = logits[:, -1, :]
-        
-        # Clear cache after generation to free memory
-        if use_kv_cache:
-            self.model.clear_cache()
+        yield from stream_tokens(
+            self.model, self.tokenizer, prompt, self.config["context_length"], self.device,
+            max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
+            repetition_penalty=repetition_penalty, use_kv_cache=use_kv_cache,
+        )

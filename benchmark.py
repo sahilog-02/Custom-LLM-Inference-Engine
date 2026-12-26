@@ -1,4 +1,4 @@
-"""Measure real performance numbers for CV bullets."""
+"""Measure load time, latency, throughput, and peak GPU memory."""
 import time
 import torch
 from fast_llm import FastLLM

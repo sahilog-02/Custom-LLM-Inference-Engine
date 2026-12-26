@@ -1,0 +1,7 @@
+# Downloaded model weights
+meta-llama_*/
+*.safetensors
+
+__pycache__/
+.venv/
+venv/
